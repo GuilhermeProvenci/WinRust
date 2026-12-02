@@ -66,6 +66,7 @@ pub unsafe fn close() {
     if let Some(s) = old {
         for h in s.thumbs { if h != 0 { DwmUnregisterThumbnail(h); } }
         for icon in s.icons { if !icon.is_null() { DestroyIcon(icon); } }
+        dragdrop::revoke(s.hwnd);
         DestroyWindow(s.hwnd);
     }
 }
@@ -110,6 +111,7 @@ pub unsafe fn show(button: i32) -> bool {
         class.as_ptr(), wide("Window previews").as_ptr(), WS_POPUP | WS_CLIPCHILDREN,
         0, 0, 1, 1, BAR.load(Relaxed) as HWND, null_mut(), hi, null());
     if hwnd.is_null() { return false; }
+    dragdrop::register_previews(hwnd);
     STATE.with_borrow_mut(|s| *s = Some(Preview { hwnd, button, wins, thumbs: vec![], icons: vec![], minimized: vec![], page: 0, cols: 1, cell_w: sc(240), hot: -1, away: 0 }));
     rebuild();
     SetTimer(hwnd, 1, 100, None);

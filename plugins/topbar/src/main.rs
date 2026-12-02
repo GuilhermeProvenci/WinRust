@@ -3021,6 +3021,13 @@ unsafe fn on_drop(hwnd: HWND, hd: HDROP) {
     pin_dropped(hwnd, h, files);
 }
 
+/// The OLE drop on the bar (`dragdrop`), at a screen point.
+pub(crate) unsafe fn drop_files(hwnd: HWND, screen: POINT, files: Vec<String>) {
+    let mut pt = screen;
+    ScreenToClient(hwnd, &mut pt);
+    pin_dropped(hwnd, hit(hwnd, pt.x, pt.y), files);
+}
+
 unsafe fn pin_dropped(hwnd: HWND, h: i32, files: Vec<String>) {
     press(if h == NONE { 0 } else { h });
     if h == 0 {
@@ -3066,8 +3073,8 @@ thread_local! {
 }
 
 /// A drag from another app moves over the bar (screen point, from `dragdrop`): a window button opens its previews and then
-/// brings its window forward while the drag is held over it, like the Windows taskbar.
-pub(crate) unsafe fn drag_over(hwnd: HWND, screen: POINT) {
+/// brings its window forward while the drag is held over it, like the Windows taskbar. True when a drop here pins the files.
+pub(crate) unsafe fn drag_over(hwnd: HWND, screen: POINT) -> bool {
     let mut p = screen;
     ScreenToClient(hwnd, &mut p);
     let h = hit(hwnd, p.x, p.y);
@@ -3092,6 +3099,7 @@ pub(crate) unsafe fn drag_over(hwnd: HWND, screen: POINT) {
     } else if previews::button() == h {
         AIM_FROM.set(screen);
     }
+    !window_button(h)
 }
 
 /// The drag left the bar or was dropped.
@@ -4005,7 +4013,7 @@ fn main() {
         for m in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */, WM_COPYDATA] {
             ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, null_mut());
         }
-        dragdrop::init(); // drags from other apps held over a window button bring the window forward
+        dragdrop::init(hwnd); // drags from other apps held over a window button bring the window forward
         let fc = wide("topbar_trayfly");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(fly_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: fc.as_ptr(), ..zeroed() });
         TRAYFLY.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, fc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
