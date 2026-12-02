@@ -2,10 +2,11 @@
 //! bring the window forward so the files can be dropped into it; held over a preview card they bring that window.
 //!
 //! With normal rights the bar and the previews are OLE drop targets (IDropTarget): DragEnter/DragOver/DragLeave/Drop come
-//! from the drag itself. Windows does not deliver OLE drags from normal-rights apps to an elevated window, so an elevated bar
-//! falls back to following the drag: a WinEvent hook reports when another process takes the mouse capture and, only while
-//! that capture lasts, a low-level mouse hook reports where the pointer is. Nothing is polled in either mode; the only
-//! timers are one-shot "held long enough" timers. Elevated, dropping on the bar arrives as WM_DROPFILES (pin / add to Start).
+//! from the drag itself. Windows does not deliver OLE drags from normal-rights apps to an elevated window (the bar is
+//! installed as an elevated logon task), so an elevated bar follows the mouse instead: a low-level mouse hook on a thread of
+//! its own tells the bar when a button pressed elsewhere is held over it or over the previews (moving a window by its frame
+//! does not count). Nothing is polled in either mode; the only timers are one-shot "held long enough" timers. Elevated,
+//! dropping on the bar arrives as WM_DROPFILES (pin / add to Start).
 use super::*;
 use std::path::PathBuf;
 use windows::{
@@ -23,14 +24,10 @@ use windows::{
 use windows_sys::Win32::{
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::Threading::{GetCurrentProcess, OpenProcessToken},
-    UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook},
 };
 
 thread_local! {
     static OLE: Cell<bool> = const { Cell::new(false) };
-    static MOUSE: Cell<HHOOK> = const { Cell::new(null_mut()) };
-    // where the pointer was at the last move (hook mode): 0 elsewhere, 1 over the bar, 2 over the previews
-    static WHERE: Cell<u8> = const { Cell::new(0) };
 }
 
 /// Starts taking part in drags from other apps (once, on the bar's thread).
@@ -41,13 +38,14 @@ pub unsafe fn init(bar: HWND) {
         OLE.set(RegisterDragDrop(WHWND(bar), &t).is_ok());
     }
     if !OLE.get() {
-        SetWinEventHook(EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND, null_mut(), Some(on_capture), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        start_hook_thread(bar);
     }
-    log(&format!("drag over the bar: {} (elevated: {elevated})", if OLE.get() { "OLE drop target" } else { "capture hook" }));
+    log(&format!("drag over the bar: {} (elevated: {elevated})", if OLE.get() { "OLE drop target" } else { "mouse hook thread" }));
 }
 
-/// The previews popup takes part in a drag too (OLE mode; the hook mode finds it by its rectangle).
+/// The previews popup takes part in a drag too.
 pub unsafe fn register_previews(popup: HWND) {
+    set_popup(popup);
     if OLE.get() {
         let t: IDropTarget = Target { hwnd: popup as isize, previews: true }.into();
         let _ = RegisterDragDrop(WHWND(popup), &t);
@@ -56,6 +54,7 @@ pub unsafe fn register_previews(popup: HWND) {
 
 /// Before the popup is destroyed (RevokeDragDrop needs the live window).
 pub unsafe fn revoke(popup: HWND) {
+    set_popup(null_mut());
     if OLE.get() {
         let _ = RevokeDragDrop(WHWND(popup));
     }
@@ -151,73 +150,106 @@ fn hdrop_paths(o: &IDataObject) -> Vec<PathBuf> {
     }
 }
 
-// ---------- capture hook (elevated bar) ----------
+// ---------- mouse hook thread (elevated bar) ----------
 
-const EVENT_SYSTEM_CAPTURESTART: u32 = 0x0008;
-const EVENT_SYSTEM_CAPTUREEND: u32 = 0x0009;
-const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
-const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+/// Posted to the bar by the hook thread: wp 1 = over the bar, 2 = over the previews, 0 = left them / released; lp = point.
+pub const DRAG_MSG: u32 = WM_APP + 20;
 
-unsafe extern "system" fn on_capture(_h: HWINEVENTHOOK, event: u32, _w: HWND, _o: i32, _c: i32, _t: u32, _ms: u32) {
-    // only a capture taken while a button is held can be a drag (menus and some controls capture without one)
-    let held = GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0;
-    if event == EVENT_SYSTEM_CAPTURESTART && held && MOUSE.get().is_null() {
-        MOUSE.set(SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), GetModuleHandleW(null()), 0));
-    } else if event == EVENT_SYSTEM_CAPTUREEND {
-        stop();
-    }
+static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static POPUP: AtomicIsize = AtomicIsize::new(0);
+// hook thread only: a button is held / it was pressed outside the bar and the previews / last place reported
+static DOWN: AtomicBool = AtomicBool::new(false);
+static FROM_OUTSIDE: AtomicBool = AtomicBool::new(false);
+static PLACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A low-level mouse hook on a thread of its own (it must answer every mouse event at once, the bar's thread may be
+/// painting). Per event it compares a point with two rectangles, and only while a button pressed outside the bar is held;
+/// the bar hears about it only when such a press moves over the bar or the previews.
+unsafe fn start_hook_thread(bar: HWND) {
+    BAR_HWND.store(bar as isize, Relaxed);
+    thread::spawn(|| unsafe {
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), GetModuleHandleW(null()), 0);
+        log(&format!("mouse hook: {}", if hook.is_null() { "failed" } else { "on" }));
+        let mut m: MSG = zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {}
+    });
 }
 
-unsafe fn stop() {
-    let hook = MOUSE.replace(null_mut());
-    if !hook.is_null() {
-        UnhookWindowsHookEx(hook);
-    }
-    leave();
-}
-
-unsafe fn leave() {
-    match WHERE.replace(0) {
-        1 => drag_leave(BAR.load(Relaxed) as HWND),
-        2 => previews::drag_leave(),
-        _ => {}
-    }
+/// The previews popup, so the hook thread can find it (0 = none).
+pub fn set_popup(popup: HWND) {
+    POPUP.store(popup as isize, Relaxed);
 }
 
 fn inside(r: RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 
+unsafe fn place_of(p: POINT) -> u8 {
+    let mut r: RECT = zeroed();
+    let popup = POPUP.load(Relaxed) as HWND;
+    if !popup.is_null() && GetWindowRect(popup, &mut r) != 0 && inside(r, p) {
+        return 2;
+    }
+    let bar = BAR_HWND.load(Relaxed) as HWND;
+    if !bar.is_null() && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut r) != 0 && inside(r, p) { 1 } else { 0 }
+}
+
+/// Moving or sizing a window by its frame is not a drag of files.
+unsafe fn moving_a_window() -> bool {
+    let mut gi: GUITHREADINFO = zeroed();
+    gi.cbSize = size_of::<GUITHREADINFO>() as u32;
+    GetGUIThreadInfo(0, &mut gi) != 0 && gi.flags & (GUI_INMOVESIZE | GUI_INMENUMODE) != 0
+}
+
+unsafe fn report(place: u8, p: POINT) {
+    let bar = BAR_HWND.load(Relaxed) as HWND;
+    PostMessageW(bar, DRAG_MSG, place as usize, ((p.y as u16 as isize) << 16) | p.x as u16 as isize);
+}
+
 unsafe extern "system" fn on_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
+        let p = (*(lp as *const MSLLHOOKSTRUCT)).pt;
         match wp as u32 {
-            WM_MOUSEMOVE => moved((*(lp as *const MSLLHOOKSTRUCT)).pt),
-            // the drop (or a cancel): WM_DROPFILES does the rest; the capture end removes the hook
-            WM_LBUTTONUP | WM_RBUTTONUP => leave(),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                DOWN.store(true, Relaxed);
+                FROM_OUTSIDE.store(place_of(p) == 0, Relaxed);
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP => {
+                DOWN.store(false, Relaxed);
+                if PLACE.swap(0, Relaxed) != 0 { report(0, p); }
+            }
+            WM_MOUSEMOVE if DOWN.load(Relaxed) && FROM_OUTSIDE.load(Relaxed) => {
+                let now = place_of(p);
+                let was = PLACE.load(Relaxed);
+                if now != 0 && (was != 0 || !moving_a_window()) {
+                    PLACE.store(now, Relaxed);
+                    report(now, p);
+                } else if was != 0 {
+                    PLACE.store(0, Relaxed);
+                    report(0, p);
+                }
+            }
             _ => {}
         }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
-/// Cheap for every move: two window rectangles; the bar's own work runs only over the bar or the previews.
-unsafe fn moved(p: POINT) {
-    let bar = BAR.load(Relaxed) as HWND;
-    let mut r: RECT = zeroed();
-    let now = if previews::rect().is_some_and(|r| inside(r, p)) {
-        2
-    } else if !bar.is_null() && GetWindowRect(bar, &mut r) != 0 && inside(r, p) && IsWindowVisible(bar) != 0 {
-        1
-    } else {
-        0
-    };
-    if WHERE.get() != now {
-        leave();
-        WHERE.set(now);
-    }
-    match now {
-        1 => { drag_over(bar, p); }
-        2 => previews::drag_over(p),
-        _ => {}
+/// DRAG_MSG on the bar's thread.
+pub unsafe fn on_drag_msg(bar: HWND, wp: WPARAM, lp: LPARAM) {
+    let p = POINT { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 };
+    match wp {
+        1 => {
+            previews::drag_leave();
+            drag_over(bar, p);
+        }
+        2 => {
+            drag_leave(bar);
+            previews::drag_over(p);
+        }
+        _ => {
+            drag_leave(bar);
+            previews::drag_leave();
+        }
     }
 }

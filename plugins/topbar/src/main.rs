@@ -3735,6 +3735,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
         WM_TIMER if wp == DRAG_DWELL => drag_dwell(hwnd),
+        dragdrop::DRAG_MSG => dragdrop::on_drag_msg(hwnd, wp, lp),
         WM_TIMER if wp == AIM => aim_settled(hwnd),
         WM_TIMER if wp == 3 => { fs_update(hwnd); monitors::sync_autohide(hwnd); },
         WM_TIMER if wp == 7 => {
