@@ -20,6 +20,7 @@ extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 mod clip;
+mod dragdrop;
 mod kbhook;
 mod monitors;
 mod fly;
@@ -3013,6 +3014,14 @@ unsafe fn on_drop(hwnd: HWND, hd: HDROP) {
         .collect();
     DragFinish(hd);
     let h = hit(hwnd, pt.x, pt.y);
+    if window_button(h) {
+        InvalidateRect(hwnd, null(), 0);
+        return; // like the Windows taskbar: an open app's button takes no files (they go into its window)
+    }
+    pin_dropped(hwnd, h, files);
+}
+
+unsafe fn pin_dropped(hwnd: HWND, h: i32, files: Vec<String>) {
     press(if h == NONE { 0 } else { h });
     if h == 0 {
         let added: Vec<&String> = files.iter().filter(|f| fly::start_pin(f)).collect();
@@ -3030,6 +3039,124 @@ unsafe fn on_drop(hwnd: HWND, hd: HDROP) {
         refresh_buttons();
     }
     InvalidateRect(hwnd, null(), 0);
+}
+
+/// A button of an app with open windows.
+fn window_button(h: i32) -> bool {
+    h >= 1 && BTNS.with_borrow(|b| b.get(h as usize).is_some_and(|b| !b.wins.is_empty()))
+}
+
+/// Restores a window if minimized and puts it in front.
+unsafe fn bring(w: HWND) {
+    if IsWindow(w) == 0 { return; }
+    if IsIconic(w) != 0 {
+        ShowWindow(w, SW_RESTORE);
+    }
+    force_fg(w);
+}
+
+const DRAG_DWELL: usize = 8; // timer: an outside drag held over a window button
+const AIM: usize = 9; // timer: the pointer settled on a neighbour while heading for the open previews
+
+thread_local! {
+    // the button under a drag from another app, and how far its dwell got (0 = nothing yet, 1 = previews shown)
+    static DRAG_IN: Cell<(i32, u8)> = const { Cell::new((NONE, 0)) };
+    // last screen point over the button whose previews are open: the apex of the triangle of intent
+    static AIM_FROM: Cell<POINT> = const { Cell::new(POINT { x: 0, y: 0 }) };
+}
+
+/// A drag from another app moves over the bar (screen point, from `dragdrop`): a window button opens its previews and then
+/// brings its window forward while the drag is held over it, like the Windows taskbar.
+pub(crate) unsafe fn drag_over(hwnd: HWND, screen: POINT) {
+    let mut p = screen;
+    ScreenToClient(hwnd, &mut p);
+    let h = hit(hwnd, p.x, p.y);
+    if DRAG_IN.get().0 != h {
+        DRAG_IN.set((h, 0));
+        HOT.set(h);
+        hide_tip(hwnd);
+        KillTimer(hwnd, DRAG_DWELL);
+        let open = previews::button();
+        if open == h {
+            AIM_FROM.set(screen);
+        } else if open != NONE && !aiming(screen) {
+            previews::close();
+        }
+        if window_button(h) && open != h {
+            SetTimer(hwnd, DRAG_DWELL, 400, None);
+        } else if window_button(h) {
+            DRAG_IN.set((h, 1));
+            SetTimer(hwnd, DRAG_DWELL, 600, None);
+        }
+        InvalidateRect(hwnd, null(), 0);
+    } else if previews::button() == h {
+        AIM_FROM.set(screen);
+    }
+}
+
+/// The drag left the bar or was dropped.
+pub(crate) unsafe fn drag_leave(hwnd: HWND) {
+    DRAG_IN.set((NONE, 0));
+    KillTimer(hwnd, DRAG_DWELL);
+    HOT.set(NONE);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// The drag stayed on one window button: first its previews (pick a window there), then, with a single window, that window.
+unsafe fn drag_dwell(hwnd: HWND) {
+    KillTimer(hwnd, DRAG_DWELL);
+    let (h, stage) = DRAG_IN.get();
+    if !window_button(h) { return; }
+    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.get(h as usize).map(|b| b.wins.iter().copied().filter(|&w| IsWindow(w) != 0).collect()).unwrap_or_default());
+    if stage == 0 {
+        previews::show(h);
+        DRAG_IN.set((h, 1));
+        if wins.len() == 1 { SetTimer(hwnd, DRAG_DWELL, 600, None); }
+    } else if let [w] = wins[..] {
+        previews::close();
+        bring(w);
+    }
+}
+
+/// True while the pointer, now off the button whose previews are open, still moves toward them: inside the triangle from the
+/// last point on that button to the previews' near edge (the "triangle of intent" of menus), so crossing a neighbouring
+/// button on the way does not swap the previews.
+unsafe fn aiming(now: POINT) -> bool {
+    let (Some(popup), bar) = (previews::rect(), BAR.load(Relaxed) as HWND) else { return false };
+    let mut b: RECT = zeroed();
+    GetWindowRect(bar, &mut b);
+    in_aim(AIM_FROM.get(), now, popup, b, sc(12))
+}
+
+fn in_aim(from: POINT, now: POINT, popup: RECT, bar: RECT, slack: i32) -> bool {
+    let (a, c) = if popup.bottom <= bar.top + 1 {
+        (POINT { x: popup.left - slack, y: popup.bottom }, POINT { x: popup.right + slack, y: popup.bottom })
+    } else if popup.top >= bar.bottom - 1 {
+        (POINT { x: popup.left - slack, y: popup.top }, POINT { x: popup.right + slack, y: popup.top })
+    } else if popup.right <= bar.left + 1 {
+        (POINT { x: popup.right, y: popup.top - slack }, POINT { x: popup.right, y: popup.bottom + slack })
+    } else {
+        (POINT { x: popup.left, y: popup.top - slack }, POINT { x: popup.left, y: popup.bottom + slack })
+    };
+    let cross = |p: POINT, q: POINT, r: POINT| (q.x - p.x) as i64 * (r.y - p.y) as i64 - (q.y - p.y) as i64 * (r.x - p.x) as i64;
+    let (d1, d2, d3) = (cross(from, a, now), cross(a, c, now), cross(c, from, now));
+    let neg = d1 < 0 || d2 < 0 || d3 < 0;
+    let pos = d1 > 0 || d2 > 0 || d3 > 0;
+    (from.x != now.x || from.y != now.y) && !(neg && pos)
+}
+
+/// The pointer stopped on a neighbour instead of reaching the previews: they follow it now.
+unsafe fn aim_settled(hwnd: HWND) {
+    KillTimer(hwnd, AIM);
+    let h = HOT.get();
+    let mut p: POINT = zeroed();
+    GetCursorPos(&mut p);
+    // off the buttons (the gap up to the previews) the previews' own timer decides
+    if h == NONE || previews::button() == h || previews::rect().is_some_and(|r| PtInRect(&r, p) != 0) { return; }
+    previews::close();
+    if !fly::any_open() && !previews::show(h) {
+        show_tip(tip_text(h), tip_cx(&bar_layout(hwnd), h));
+    }
 }
 
 /// The junk remover (purge, installed on request): lists what it would delete and asks for YES in its own elevated console.
@@ -3599,6 +3726,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
+        WM_TIMER if wp == DRAG_DWELL => drag_dwell(hwnd),
+        WM_TIMER if wp == AIM => aim_settled(hwnd),
         WM_TIMER if wp == 3 => { fs_update(hwnd); monitors::sync_autohide(hwnd); },
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
@@ -3661,15 +3790,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
-            let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+            let h = hit(hwnd, x, y);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            if HOT.replace(h) != h {
-                hide_tip(hwnd);
-                if h != previews::button() { previews::close(); }
+            let mut screen = POINT { x, y };
+            ClientToScreen(hwnd, &mut screen);
+            let changed = HOT.replace(h) != h;
+            let open = previews::button();
+            if open != NONE && h == open {
+                AIM_FROM.set(screen);
+                if changed { KillTimer(hwnd, AIM); }
+            } else if open != NONE && aiming(screen) {
+                // crossing a neighbour on the way to the open previews: keep them; swap only once the pointer rests here
+                SetTimer(hwnd, AIM, 250, None);
+            } else if open != NONE {
+                KillTimer(hwnd, AIM);
+                previews::close();
                 if h != NONE {
-                    SetTimer(hwnd, 2, 450, None);
+                    SetTimer(hwnd, 2, 60, None); // the previews were already up: the next ones follow at once
                 }
+            } else if changed && h != NONE {
+                SetTimer(hwnd, 2, 450, None);
+            }
+            if changed {
+                hide_tip(hwnd);
                 InvalidateRect(hwnd, null(), 0);
             }
         }
@@ -3861,6 +4005,7 @@ fn main() {
         for m in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */, WM_COPYDATA] {
             ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, null_mut());
         }
+        dragdrop::init(); // drags from other apps held over a window button bring the window forward
         let fc = wide("topbar_trayfly");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(fly_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: fc.as_ptr(), ..zeroed() });
         TRAYFLY.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, fc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
@@ -3903,6 +4048,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn previews_stay_while_the_pointer_heads_for_them() {
+        use super::{POINT, RECT, in_aim};
+        let bar = RECT { left: 0, top: 1040, right: 1920, bottom: 1080 };
+        let popup = RECT { left: 400, top: 840, right: 900, bottom: 1032 }; // above the button at x 640
+        let from = POINT { x: 640, y: 1050 };
+        assert!(in_aim(from, POINT { x: 700, y: 1044 }, popup, bar, 12), "diagonal over the right neighbour, toward the cards");
+        assert!(in_aim(from, POINT { x: 580, y: 1045 }, popup, bar, 12), "diagonal over the left neighbour");
+        assert!(!in_aim(from, POINT { x: 700, y: 1055 }, popup, bar, 12), "sideways along the bar: the neighbour's previews");
+        assert!(!in_aim(from, POINT { x: 1000, y: 1041 }, popup, bar, 12), "past the popup's far edge");
+        assert!(!in_aim(from, from, popup, bar, 12), "no movement");
+        let side = RECT { left: 0, top: 0, right: 48, bottom: 1080 }; // bar on the left edge, popup to its right
+        let popup = RECT { left: 56, top: 300, right: 300, bottom: 700 };
+        assert!(in_aim(POINT { x: 20, y: 500 }, POINT { x: 40, y: 540 }, popup, side, 12));
+        assert!(!in_aim(POINT { x: 20, y: 500 }, POINT { x: 20, y: 560 }, popup, side, 12));
+    }
+
     #[test]
     fn squirrel_groups_only_the_updater_app() {
         let identity = (r"c:\users\a\discord".to_string(), "discord.exe".to_string());

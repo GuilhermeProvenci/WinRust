@@ -23,3 +23,9 @@ A integração completa continua pendente: barra orientada a eventos, notificaç
 Também foi adaptada parte de #197 (`c673dc5`): ao ocultar ou reposicionar a barra durante tela cheia, não elevá-la sobre outras janelas. Isso não inclui toda a lógica de estabilização de tela cheia do upstream; valide com jogos em ambos os monitores. O Alt+Tab também ignora o movimento sintético gerado quando abre sob um ponteiro parado (#183/#116).
 
 Em 27/11, a integração com a barra ganhou ícones próprios para as miniaturas indisponíveis/minimizadas, liberação dos recursos ao fechar e clique central para fechar a miniatura. Um atalho adicional do Rust Explorer só é ocultado quando há outro do Explorador e as datas do atalho e do marcador comprovam que foram criados juntos; nenhum atalho é apagado. Se as datas não puderem ser verificadas, ambos permanecem visíveis.
+
+## Arrastar sobre a barra (próprio do fork)
+
+Arrastar arquivos de outro app (Rust Explorer, Explorador) e segurar sobre o botão de uma janela abre as prévias e, em seguida, traz a janela para a frente; segurar sobre um cartão da prévia traz aquela janela. Como a barra roda elevada, o Windows não entrega arrastos OLE de apps comuns para ela: o fork acompanha o arrasto por um hook WinEvent de captura do mouse (`EVENT_SYSTEM_CAPTURESTART/END`) e, só enquanto a captura dura, um hook `WH_MOUSE_LL` (`plugins/topbar/src/dragdrop.rs`). Soltar sobre o botão de um app aberto não fixa mais os arquivos na barra. As prévias usam o "triângulo de intenção": atravessar o botão vizinho a caminho dos cartões não troca a prévia.
+
+O upstream resolveu o mesmo problema com `drag_hover`, verificado pelo timer de 1 s (commit `e5627ae`, #265). Ao integrar esse commit, **não traga `drag_hover` nem sua chamada no `WM_TIMER`**: a versão do fork já cobre o caso, sem polling.
