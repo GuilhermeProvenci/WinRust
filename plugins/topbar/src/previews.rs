@@ -22,12 +22,51 @@ thread_local! {
 
 pub fn is_open() -> bool { STATE.with_borrow(|s| s.is_some()) }
 pub fn button() -> i32 { STATE.with_borrow(|s| s.as_ref().map_or(NONE, |s| s.button)) }
+/// Screen rectangle of the open popup.
+pub unsafe fn rect() -> Option<RECT> {
+    let hwnd = STATE.with_borrow(|s| s.as_ref().map(|s| s.hwnd))?;
+    let mut r: RECT = zeroed();
+    (GetWindowRect(hwnd, &mut r) != 0).then_some(r)
+}
+
+const DRAG_DWELL: usize = 2; // timer: a drag from another app held over a card
+
+/// A drag from another app moves over the popup (screen point): the card under it lights up, and held there for a moment
+/// its window comes forward so the drag can be dropped into it.
+pub unsafe fn drag_over(screen: POINT) {
+    let Some(hwnd) = STATE.with_borrow(|s| s.as_ref().map(|s| s.hwnd)) else { return };
+    let mut p = screen;
+    ScreenToClient(hwnd, &mut p);
+    let changed = STATE.with_borrow_mut(|state| {
+        let Some(s) = state else { return false };
+        let hot = (0..s.thumbs.len()).find(|&i| contains(card_rect(s, i), p.x, p.y)).map_or(-1, |i| i as i32);
+        s.away = 0;
+        let changed = s.hot != hot;
+        s.hot = hot;
+        changed
+    });
+    if changed {
+        InvalidateRect(hwnd, null(), 0);
+        KillTimer(hwnd, DRAG_DWELL);
+        if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.hot >= 0)) {
+            SetTimer(hwnd, DRAG_DWELL, 500, None);
+        }
+    }
+}
+
+/// The drag left the popup or was dropped on it.
+pub unsafe fn drag_leave() {
+    let Some(hwnd) = STATE.with_borrow_mut(|state| state.as_mut().map(|s| { s.hot = -1; s.hwnd })) else { return };
+    KillTimer(hwnd, DRAG_DWELL);
+    InvalidateRect(hwnd, null(), 0);
+}
 
 pub unsafe fn close() {
     let old = STATE.with_borrow_mut(Option::take);
     if let Some(s) = old {
         for h in s.thumbs { if h != 0 { DwmUnregisterThumbnail(h); } }
         for icon in s.icons { if !icon.is_null() { DestroyIcon(icon); } }
+        dragdrop::revoke(s.hwnd);
         DestroyWindow(s.hwnd);
     }
 }
@@ -72,6 +111,7 @@ pub unsafe fn show(button: i32) -> bool {
         class.as_ptr(), wide("Window previews").as_ptr(), WS_POPUP | WS_CLIPCHILDREN,
         0, 0, 1, 1, BAR.load(Relaxed) as HWND, null_mut(), hi, null());
     if hwnd.is_null() { return false; }
+    dragdrop::register_previews(hwnd);
     STATE.with_borrow_mut(|s| *s = Some(Preview { hwnd, button, wins, thumbs: vec![], icons: vec![], minimized: vec![], page: 0, cols: 1, cell_w: sc(240), hot: -1, away: 0 }));
     rebuild();
     SetTimer(hwnd, 1, 100, None);
@@ -178,6 +218,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_ERASEBKGND => 1,
         WM_PAINT => { paint(hwnd); 0 }
+        WM_TIMER if wp == DRAG_DWELL => {
+            KillTimer(hwnd, DRAG_DWELL);
+            let w = STATE.with_borrow(|state| state.as_ref().and_then(|s| (s.hot >= 0).then(|| s.wins.get(s.page * s.cols + s.hot as usize).copied()).flatten()));
+            if let Some(w) = w {
+                close();
+                bring(w);
+            }
+            0
+        }
         WM_TIMER => {
             let mut pt: POINT = zeroed(); GetCursorPos(&mut pt);
             let mut rect: RECT = zeroed(); GetWindowRect(hwnd, &mut rect);

@@ -1212,13 +1212,32 @@ mod sh {
         out
     }
 
-    /// Starts an OLE drag of `paths` (blocks until dropped).
-    pub fn drag(h: *mut c_void, paths: &[PathBuf]) -> Result<()> {
+    #[implement(IDropSource)]
+    struct DropSource;
+
+    impl IDropSource_Impl for DropSource_Impl {
+        fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            const BUTTONS: u32 = 0x1 | 0x2 | 0x10; // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON
+            if escape.as_bool() { DRAGDROP_S_CANCEL } else if keys.0 & BUTTONS == 0 { DRAGDROP_S_DROP } else { S_OK }
+        }
+        fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT { DRAGDROP_S_USEDEFAULTCURSORS }
+    }
+
+    /// Starts an OLE drag of `paths` (blocks until dropped); `list` paints the drag image.
+    /// Not SHDoDragDrop: it builds the drag image itself and, when that fails (photos: the thumbnail), gives up the whole drag
+    /// with E_INVALIDARG, so images could not be dragged anywhere. Here the image is best effort and the drag always runs.
+    pub fn drag(h: *mut c_void, list: *mut c_void, paths: &[PathBuf]) -> Result<()> {
         unsafe {
-            let hwnd = HWND(h);
-            let data: IDataObject = ui(hwnd, paths)?;
-            SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
-            Ok(())
+            let data: IDataObject = ui(HWND(h), paths)?;
+            if let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(HWND(list), &mut pt);
+                let _ = helper.InitializeFromWindow(Some(HWND(list)), Some(&pt), &data);
+            }
+            let source: IDropSource = DropSource.into();
+            let mut effect = DROPEFFECT_NONE;
+            DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect).ok()
         }
     }
 
@@ -1811,7 +1830,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         drag_log(&format!("BEGINDRAG desk={} selected={}", desk(), paths.len()));
                         if !paths.is_empty() {
                             if desk() { let p = (*(lp as *const NMLISTVIEW)).ptAction; desk::drag_start((p.x, p.y)); }
-                            let r = sh::drag(h, &paths);
+                            let r = sh::drag(h, list, &paths);
                             drag_log(&format!("drag finished: {r:?}"));
                             // dropped on the desktop itself: the icons were moved (or went into a folder icon), no reload needed
                             let handled = desk() && desk::drag_end(h, list);
